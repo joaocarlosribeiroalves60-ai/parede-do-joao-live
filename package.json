@@ -1,0 +1,1 @@
+{"dependencies":{"https-proxy-agent":"^9.1.0","tiktok-live-connector":"^2.6.0"},"description":"Servidor que lê a live do TikTok do João e manda os novos seguidores para a Parede de Seguidores.","main":"server.js","name":"parede-do-joao-live","scripts":{"start":"node server.js"},"version":"1.0.0"}
