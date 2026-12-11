@@ -35,17 +35,36 @@ const seenFollowers = new Set();
 let liveState = 'offline'; // offline | connecting | live
 let lastError = '';
 
+// Envia um frame de texto WebSocket de verdade (socket TCP puro não tem
+// .send() — sem o frame, o navegador descarta a mensagem).
+function wsSend(socket, text) {
+  const payload = Buffer.from(text, 'utf8');
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.from([0x81, payload.length]);
+  } else if (payload.length < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81; header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81; header[1] = 127;
+    header.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  socket.write(Buffer.concat([header, payload]));
+}
+
 function broadcast(obj) {
   const msg = JSON.stringify(obj);
   for (const ws of [...clients]) {
-    try { ws.send(msg); } catch (e) { clients.delete(ws); }
+    try { wsSend(ws, msg); } catch (e) { clients.delete(ws); }
   }
 }
 
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, username: USERNAME, live: liveState, followersSeen: seenFollowers.size, lastError }));
+    res.end(JSON.stringify({ ok: true, username: USERNAME, live: liveState, followersSeen: seenFollowers.size, wallsConnected: clients.size, lastError }));
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -64,12 +83,23 @@ server.on('upgrade', (req, socket) => {
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
   clients.add(socket);
-  socket.on('data', () => {}); // a parede só recebe
+  socket.on('data', (buf) => {
+    // Responde ping (0x89) com pong (0x8a) e fecha no close (0x88)
+    if (!buf.length) return;
+    const opcode = buf[0] & 0x0f;
+    if (opcode === 0x9) { try { socket.write(Buffer.from([0x8a, 0])); } catch (e) {} }
+    if (opcode === 0x8) { clients.delete(socket); try { socket.end(); } catch (e) {} }
+  });
   socket.on('close', () => clients.delete(socket));
   socket.on('error', () => clients.delete(socket));
   console.log('Parede conectada. Clientes:', clients.size);
   // Avisa a parede do estado atual na hora
-  try { socket.send(JSON.stringify({ type: 'status', live: liveState })); } catch (e) {}
+  try { wsSend(socket, JSON.stringify({ type: 'status', live: liveState })); } catch (e) {}
+  // Reenvia quem já seguiu nesta sessão, pra parede não perder ninguém
+  // se ela conectar/recarregar depois do follow.
+  for (const name of seenFollowers) {
+    try { wsSend(socket, JSON.stringify({ type: 'follow', username: name, nickname: name, replay: true })); } catch (e) {}
+  }
 });
 
 // Agente de proxy: só existe quando a VM/servidor usa proxy (ex. este ambiente).
