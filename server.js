@@ -32,6 +32,9 @@ const RETRY_MS = 60 * 1000; // tenta de novo a cada 1 min quando a live está of
 
 const clients = new Set();
 const seenFollowers = new Set();
+const recentGifts = []; // últimos presentes, reenviados se a parede reconectar
+let giftsSeen = 0;
+let lastEvent = '';
 let liveState = 'offline'; // offline | connecting | live
 let lastError = '';
 
@@ -64,7 +67,7 @@ function broadcast(obj) {
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, username: USERNAME, live: liveState, followersSeen: seenFollowers.size, wallsConnected: clients.size, lastError }));
+    res.end(JSON.stringify({ ok: true, username: USERNAME, live: liveState, followersSeen: seenFollowers.size, giftsSeen, wallsConnected: clients.size, lastEvent, lastError }));
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -100,6 +103,9 @@ server.on('upgrade', (req, socket) => {
   for (const name of seenFollowers) {
     try { wsSend(socket, JSON.stringify({ type: 'follow', username: name, nickname: name, replay: true })); } catch (e) {}
   }
+  for (const g of recentGifts) {
+    try { wsSend(socket, JSON.stringify({ ...g, replay: true })); } catch (e) {}
+  }
 });
 
 // Agente de proxy: só existe quando a VM/servidor usa proxy (ex. este ambiente).
@@ -129,6 +135,7 @@ async function connectLive() {
     const name = (data.user && (data.user.uniqueId || data.user.nickname)) || 'seguidor';
     if (seenFollowers.has(name)) return;
     seenFollowers.add(name);
+    lastEvent = 'follow:' + name;
     console.log('NOVO SEGUIDOR:', name);
     broadcast({ type: 'follow', username: name, nickname: (data.user && data.user.nickname) || name, at: new Date().toISOString() });
   });
@@ -136,8 +143,13 @@ async function connectLive() {
   conn.on(WebcastEvent.GIFT, data => {
     const name = (data.user && (data.user.uniqueId || data.user.nickname)) || 'seguidor';
     const giftName = data.giftName || data.extendedGiftInfo?.name || ('presente #' + (data.giftId || ''));
+    giftsSeen++;
+    lastEvent = 'gift:' + name + ':' + giftName;
     console.log('PRESENTE:', name, '->', giftName);
-    broadcast({ type: 'gift', username: name, nickname: (data.user && data.user.nickname) || name, gift: giftName, at: new Date().toISOString() });
+    const ev = { type: 'gift', username: name, nickname: (data.user && data.user.nickname) || name, gift: giftName, at: new Date().toISOString() };
+    recentGifts.push(ev);
+    if (recentGifts.length > 20) recentGifts.shift();
+    broadcast(ev);
   });
 
   conn.on(WebcastEvent.CHAT, data => {
@@ -167,6 +179,12 @@ async function connectLive() {
     setTimeout(connectLive, RETRY_MS);
   }
 }
+
+setInterval(() => {
+  for (const ws of [...clients]) {
+    try { ws.write(Buffer.from([0x89, 0])); } catch (e) { clients.delete(ws); try { ws.destroy(); } catch (_) {} }
+  }
+}, 25000);
 
 server.listen(PORT, () => {
   console.log(`Servidor da parede no ar na porta ${PORT}. Ouvindo a live de @${USERNAME}...`);
