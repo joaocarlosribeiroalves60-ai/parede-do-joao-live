@@ -17,9 +17,16 @@
 // cole a URL pública do servidor (wss://seu-app.onrender.com/ws).
 // Sem servidor, a parede continua funcionando no modo manual.
 //
-// Eventos: só SEGUIDOR ganha nome na parede (comentário é ignorado, como o
-// João pediu). Presente também é enviado, com o nome do presente, para o
-// efeito no centro da tela.
+// Eventos: só SEGUIDOR ganha nome na parede (como o João pediu).
+// BATALHA DE TIMES (pontuação do João, 2026-12-14): comentário "A"/"B"
+// (ou "time a"/"time b") registra o time; cada comentário de quem já tem
+// time soma +1 pro time dele (o comentário de escolha também soma);
+// presente soma +50 fixos pro time do remetente. Presente de quem não
+// escolheu time NÃO pontua — a parede anuncia chamando pra comentar A/B.
+// Valores editáveis na parede: ela manda {"type":"battle-config",
+// "commentPoints":1,"giftPoints":50} e o servidor passa a usar esses
+// valores (placar continua guardado aqui). Comentário não ganha nome na
+// parede — só seguidor.
 
 const http = require('http');
 const crypto = require('crypto');
@@ -32,6 +39,28 @@ const RETRY_MS = 60 * 1000; // tenta de novo a cada 1 min quando a live está of
 
 const clients = new Set();
 const seenFollowers = new Set();
+const userTeams = new Map(); // username -> 'A' | 'B' (batalha de times)
+let teamPicks = 0;
+// Placar guardado NO SERVIDOR: o João só tem um celular e trocar de app
+// pode desconectar a parede — ao reconectar ela recebe o estado completo
+// e o placar não zera.
+const battle = { scoreA: 0, scoreB: 0, lastScorer: null, commentPoints: 1, followPoints: 20, giftPoints: 50 };
+const pendingFollowCredit = new Set(); // seguiu antes de escolher time: +20 guardado
+let battleBroadcastTimer = null;
+// Agrupa atualizações de placar por comentário (flood): no máximo 2/s.
+function broadcastBattle() {
+  if (battleBroadcastTimer) return;
+  battleBroadcastTimer = setTimeout(() => {
+    battleBroadcastTimer = null;
+    broadcast({ type: 'battle', scoreA: battle.scoreA, scoreB: battle.scoreB, lastScorer: battle.lastScorer, commentPoints: battle.commentPoints, followPoints: battle.followPoints, giftPoints: battle.giftPoints });
+  }, 500);
+}
+function addPoints(team, points, scorer) {
+  if (!team || !(points > 0)) return;
+  if (team === 'A') battle.scoreA += points;
+  if (team === 'B') battle.scoreB += points;
+  if (scorer) battle.lastScorer = scorer;
+}
 const recentGifts = []; // últimos presentes, reenviados se a parede reconectar
 let giftsSeen = 0;
 let lastEvent = '';
@@ -67,7 +96,7 @@ function broadcast(obj) {
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, username: USERNAME, live: liveState, followersSeen: seenFollowers.size, giftsSeen, wallsConnected: clients.size, lastEvent, lastError }));
+    res.end(JSON.stringify({ ok: true, username: USERNAME, live: liveState, followersSeen: seenFollowers.size, giftsSeen, teamPicks, teamUsers: userTeams.size, scoreA: battle.scoreA, scoreB: battle.scoreB, commentPoints: battle.commentPoints, followPoints: battle.followPoints, giftPoints: battle.giftPoints, wallsConnected: clients.size, lastEvent, lastError }));
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -92,6 +121,31 @@ server.on('upgrade', (req, socket) => {
     const opcode = buf[0] & 0x0f;
     if (opcode === 0x9) { try { socket.write(Buffer.from([0x8a, 0])); } catch (e) {} }
     if (opcode === 0x8) { clients.delete(socket); try { socket.end(); } catch (e) {} }
+    if (opcode === 0x1) {
+      // Frame de texto do cliente vem mascarado; desmascara e lê o comando
+      try {
+        let len = buf[1] & 0x7f, off = 2;
+        if (len === 126) { len = buf.readUInt16BE(2); off = 4; }
+        else if (len === 127) { len = Number(buf.readBigUInt64BE(2)); off = 10; }
+        const mask = buf.slice(off, off + 4); off += 4;
+        const payload = Buffer.alloc(len);
+        for (let i = 0; i < len; i++) payload[i] = buf[off + i] ^ mask[i % 4];
+        const cmd = JSON.parse(payload.toString('utf8'));
+        if (cmd.type === 'reset-battle') {
+          battle.scoreA = 0; battle.scoreB = 0; battle.lastScorer = null;
+          console.log('BATALHA ZERADA pela parede');
+          broadcast({ type: 'battle', scoreA: 0, scoreB: 0, lastScorer: null, commentPoints: battle.commentPoints, followPoints: battle.followPoints, giftPoints: battle.giftPoints });
+        }
+        if (cmd.type === 'battle-config') {
+          const cp = Math.max(0, Math.min(1000, Number(cmd.commentPoints) || 0));
+          const fp = Math.max(0, Math.min(10000, Number(cmd.followPoints) || 0));
+          const gp = Math.max(0, Math.min(100000, Number(cmd.giftPoints) || 0));
+          battle.commentPoints = cp; battle.followPoints = fp; battle.giftPoints = gp;
+          console.log('BATALHA config: comentario +' + cp + ', seguir +' + fp + ', presente +' + gp);
+          broadcast({ type: 'battle', scoreA: battle.scoreA, scoreB: battle.scoreB, lastScorer: battle.lastScorer, commentPoints: cp, followPoints: fp, giftPoints: gp });
+        }
+      } catch (e) { /* comando inválido: ignora */ }
+    }
   });
   socket.on('close', () => clients.delete(socket));
   socket.on('error', () => clients.delete(socket));
@@ -106,6 +160,12 @@ server.on('upgrade', (req, socket) => {
   for (const g of recentGifts) {
     try { wsSend(socket, JSON.stringify({ ...g, replay: true })); } catch (e) {}
   }
+  // Reenvia os times já escolhidos, pra parede remontar o registro
+  for (const [name, team] of userTeams) {
+    try { wsSend(socket, JSON.stringify({ type: 'team', username: name, nickname: name, team, replay: true })); } catch (e) {}
+  }
+  // Estado completo da batalha: reconectar não zera o placar
+  try { wsSend(socket, JSON.stringify({ type: 'battle', scoreA: battle.scoreA, scoreB: battle.scoreB, lastScorer: battle.lastScorer, commentPoints: battle.commentPoints, followPoints: battle.followPoints, giftPoints: battle.giftPoints })); } catch (e) {}
 });
 
 // Agente de proxy: só existe quando a VM/servidor usa proxy (ex. este ambiente).
@@ -132,28 +192,78 @@ async function connectLive() {
   });
 
   conn.on(WebcastEvent.FOLLOW, data => {
-    const name = (data.user && (data.user.uniqueId || data.user.nickname)) || 'seguidor';
+    const name = (data.user && (data.user.uniqueId || data.user.displayId || data.user.nickname)) || 'seguidor';
     if (seenFollowers.has(name)) return;
     seenFollowers.add(name);
     lastEvent = 'follow:' + name;
-    console.log('NOVO SEGUIDOR:', name);
-    broadcast({ type: 'follow', username: name, nickname: (data.user && data.user.nickname) || name, at: new Date().toISOString() });
+    // Seguir = +20 pro time dele; sem time ainda, crédito guardado até
+    // comentar A/B (a parede anuncia chamando pra escolher).
+    const team = userTeams.get(name) || null;
+    const points = team ? battle.followPoints : 0;
+    if (!team) pendingFollowCredit.add(name);
+    addPoints(team, points, points > 0 ? { username: name, nickname: (data.user && data.user.nickname) || name, team, points, kind: 'follow' } : null);
+    console.log('NOVO SEGUIDOR:', name, '| time:', team || '-', '| pontos:', points);
+    broadcast({ type: 'follow', username: name, nickname: (data.user && data.user.nickname) || name, team, points, pendingFollowCredit: !team, scoreA: battle.scoreA, scoreB: battle.scoreB, at: new Date().toISOString() });
   });
 
   conn.on(WebcastEvent.GIFT, data => {
-    const name = (data.user && (data.user.uniqueId || data.user.nickname)) || 'seguidor';
-    const giftName = data.giftName || data.extendedGiftInfo?.name || ('presente #' + (data.giftId || ''));
+    const name = (data.user && (data.user.uniqueId || data.user.displayId || data.user.nickname)) || 'seguidor';
+    const giftName = data.giftName || data.extendedGiftInfo?.name || data.giftDetails?.giftName || ('presente #' + (data.giftId || ''));
+    // Valor do presente em diamantes (vários caminhos possíveis na 2.6.0);
+    // pontos da batalha = diamantes x repetições, mínimo 1.
+    const diamonds = Number(
+      data.diamondCount ?? data.giftDetails?.diamondCount ??
+      data.extendedGiftInfo?.diamond_count ?? data.extendedGiftInfo?.diamondCount ?? 0
+    ) || 0;
+    const repeat = Math.max(1, Number(data.repeatCount ?? data.repeat_count ?? 1) || 1);
+    // Presente em sequência (streak): o TikTok manda um evento por repetição
+    // com repeatCount crescendo; só pontua no fim da sequência (repeatEnd),
+    // senão o mesmo presente contaria várias vezes. Pontos FIXOS por
+    // presente (padrão +50), independente do valor em diamantes.
+    const streaking = Number(data.giftType ?? data.giftDetails?.giftType ?? 0) === 1 && !(data.repeatEnd ?? data.repeat_end);
+    const team = userTeams.get(name) || null;
+    const points = (!streaking && team) ? battle.giftPoints : 0;
+    addPoints(team, points, points > 0 ? { username: name, nickname: (data.user && data.user.nickname) || name, team, points, gift: giftName, kind: 'gift' } : null);
     giftsSeen++;
     lastEvent = 'gift:' + name + ':' + giftName;
-    console.log('PRESENTE:', name, '->', giftName);
-    const ev = { type: 'gift', username: name, nickname: (data.user && data.user.nickname) || name, gift: giftName, at: new Date().toISOString() };
+    console.log('PRESENTE:', name, '->', giftName, '| time:', team || '-', '| pontos:', points);
+    const ev = { type: 'gift', username: name, nickname: (data.user && data.user.nickname) || name, gift: giftName, team, points, diamonds, repeatCount: repeat, scoreA: battle.scoreA, scoreB: battle.scoreB, at: new Date().toISOString() };
     recentGifts.push(ev);
     if (recentGifts.length > 20) recentGifts.shift();
     broadcast(ev);
   });
 
   conn.on(WebcastEvent.CHAT, data => {
-    // Comentários são ignorados de propósito: só seguidor ganha nome na parede.
+    // Batalha: "A"/"B"/"time a"/"time b" registra o time; TODO comentário
+    // de quem já tem time soma commentPoints (padrão +1) pro time dele,
+    // inclusive o comentário de escolha. Comentário de quem não tem time
+    // e não escolheu: ignorado (não ganha nome na parede).
+    const name = (data.user && (data.user.uniqueId || data.user.displayId || data.user.nickname)) || null;
+    if (!name) return;
+    const text = String(data.comment ?? data.content ?? '').trim().toLowerCase();
+    const m = text.match(/^[#\s!]*(?:time\s*)?([ab])[#\s!.]*$/);
+    if (m) {
+      const team = m[1].toUpperCase();
+      if (userTeams.get(name) !== team) {
+        userTeams.set(name, team);
+        teamPicks++;
+        lastEvent = 'team:' + name + ':' + team;
+        // Crédito de seguir guardado: soma agora que escolheu o time.
+        let followBonus = 0;
+        if (pendingFollowCredit.has(name)) {
+          pendingFollowCredit.delete(name);
+          followBonus = battle.followPoints;
+          addPoints(team, followBonus, followBonus > 0 ? { username: name, nickname: (data.user && data.user.nickname) || name, team, points: followBonus, kind: 'follow' } : null);
+        }
+        console.log('TIME:', name, '->', team, followBonus ? '| bonus seguir +' + followBonus : '');
+        broadcast({ type: 'team', username: name, nickname: (data.user && data.user.nickname) || name, team, followBonus, scoreA: battle.scoreA, scoreB: battle.scoreB, at: new Date().toISOString() });
+      }
+    }
+    const team = userTeams.get(name) || null;
+    if (team && battle.commentPoints > 0) {
+      addPoints(team, battle.commentPoints, null);
+      broadcastBattle(); // agrupado: flood de comentários não vira flood de eventos
+    }
   });
 
   conn.on(WebcastEvent.DISCONNECTED, () => {
